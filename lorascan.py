@@ -5,26 +5,29 @@ Never transmits. Drives the Cap's SX1262 directly (spidev + GPIO character
 device ioctls, no extra packages).
 
 Pages
-  1 Spectrum   live signal level across the US 902-928 MHz band
+  1 Spectrum   live signal level across the band (US 902-928 or EU 863-870 MHz)
   2 Waterfall  the last ~2 minutes of sweeps, newest at the top
   3 Finder     listens on each Meshtastic preset's default frequency; decodes
                public default-channel packets (text, node info, telemetry...)
-  4 LoRaWAN    hops the US915 channels of a sub-band (uplinks) or the gateway
-               downlink channels and decodes LoRaWAN headers (device address,
-               network, frame counter, join requests)
+  4 LoRaWAN    hops the US915 channels of a sub-band or the EU868 channels
+               (uplinks) or the gateway downlink channels and decodes LoRaWAN
+               headers (device address, network, frame counter, join requests)
   5 Packets    every packet heard, decoded; Enter shows all fields + hex
   6 Map        coverage map: packets heard plotted where you were (Cap GPS),
                exported as a Google Earth KML file
 
 Keys (the Cardputer's arrow keys: F up, X down, Z left, C right)
-  Z / C, Tab, 1-6   change page      ESC / Q   quit
+  Z / C, Tab, 1-6   change page      ESC / Q   quit      R   region (US / EU)
   Finder: F / X select preset, Enter lock, + / - dwell time
   LoRaWAN: F / X select channel, Enter lock, S spreading factor,
            B sub-band, D uplinks / downlinks, + / - dwell
   Packets: F / X select, Enter details, T filter
   Map: K save KML        Spectrum: M clear max-hold
 
-Run with --preview out.png PAGE --mock to render without hardware.
+The region is asked for on first start and saved in ~/LoRaScan/settings.conf;
+--region US|EU or $LORASCAN_REGION override it.
+
+Run with --preview out.png PAGE --mock [--region EU] to render without hardware.
 """
 
 import ctypes
@@ -52,7 +55,7 @@ try:
 except ImportError:
     HAS_NUMPY = False
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 APP = "pocket-lorascan"
 
 W, H = 320, 170
@@ -72,11 +75,60 @@ I2C_BUS = "/dev/i2c-1"
 PI4IO_ADDR = 0x43
 TCXO_VOLTAGE_CODE = 0x06      # 3.0 V
 
-# US band
-BAND_LO, BAND_HI = 902.0, 928.0
-CAP_MAX_MHZ = 923.0           # Cap LoRa-1262 rated 868-923 MHz
-SWEEP_STEP = 0.25             # MHz
-SWEEP_POINTS = int((BAND_HI - BAND_LO) / SWEEP_STEP)   # 104
+# Cap LoRa-1262 is rated 868-923 MHz
+CAP_MIN_MHZ, CAP_MAX_MHZ = 868.0, 923.0
+
+# Regions. "mesh" is Meshtastic's frequency range for the region (firmware RadioInterface.cpp),
+# "cal" the SX1262 CalibrateImage bytes for the band (datasheet table 9-2).
+REGIONS = {
+    "US": {"name": "US 915", "long": "USA 902–928 MHz", "band": (902.0, 928.0), "step": 0.25,
+           "mesh": (902.0, 928.0), "cal": (0xE1, 0xE9), "lw": "US915",
+           "ticks": (902, 906, 910, 914, 918, 922, 926)},
+    "EU": {"name": "EU 868", "long": "Europe 863–870 MHz", "band": (863.0, 870.0), "step": 0.1,
+           "mesh": (869.4, 869.65), "cal": (0xD7, 0xDB), "lw": "EU868",
+           "ticks": (863, 864, 865, 866, 867, 868, 869, 870)},
+}
+REGION_ORDER = ["US", "EU"]
+SETTINGS_FILE = "settings.conf"
+
+
+def region_from_name(s):
+    s = (s or "").strip().upper()
+    for key in REGIONS:
+        if s.startswith(key) or s == REGIONS[key]["lw"]:
+            return key
+    return None
+
+
+def load_region():
+    """Region from $LORASCAN_REGION, else the saved setting, else None (ask the user)."""
+    env = region_from_name(os.environ.get("LORASCAN_REGION"))
+    if env:
+        return env
+    try:
+        with open(os.path.join(LOG_DIR, SETTINGS_FILE)) as f:
+            for line in f:
+                k, _, v = line.partition("=")
+                if k.strip() == "region":
+                    return region_from_name(v)
+    except OSError:
+        pass
+    return None
+
+
+def save_region(key):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, SETTINGS_FILE), "w") as f:
+            f.write("region={}\n".format(key))
+    except OSError:
+        pass
+
+
+def cap_rated(f):
+    """Inside the Cap's rated range. The EU LoRaWAN channels at 867.x MHz are within 1 MHz
+    of the rating and are treated as in range."""
+    return CAP_MIN_MHZ - 1.0 <= f <= CAP_MAX_MHZ
 
 MESH_SYNC_WORD = 0x2B
 MESH_PREAMBLE = 16
@@ -108,6 +160,7 @@ KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN = 103, 105, 106, 108
 KEY_5, KEY_6 = 6, 7
 KEY_B, KEY_D, KEY_F, KEY_K, KEY_S = 48, 32, 33, 37, 31
 KEY_X, KEY_Z, KEY_C, KEY_T = 45, 44, 46, 20   # Cardputer arrows: F up, X down, Z left, C right
+KEY_E, KEY_R, KEY_U = 18, 19, 22
 NUM_KEYS = {KEY_1: 0, KEY_2: 1, KEY_3: 2, KEY_4: 3, KEY_5: 4, KEY_6: 5}
 
 BG = (10, 12, 16)
@@ -133,7 +186,8 @@ def _stop(_s, _f):
 
 
 # --------------------------------------------------------------------------
-# Meshtastic channel math (verified: LongFast US -> 906.875, MediumFast -> 913.125)
+# Meshtastic channel math (verified: LongFast US -> 906.875, MediumFast -> 913.125,
+# LongFast EU_868 -> 869.525)
 # --------------------------------------------------------------------------
 def djb2(name):
     h = 5381
@@ -142,11 +196,15 @@ def djb2(name):
     return h
 
 
-def preset_frequency(name, bw_khz, lo=BAND_LO, hi=BAND_HI):
+def preset_frequency(name, bw_khz, lo=902.0, hi=928.0):
+    """Default frequency of a preset, or None if the preset doesn't fit the region
+    (e.g. the 500 kHz presets in EU_868, which is only 250 kHz wide)."""
     width = bw_khz / 1000.0
-    slots = int(round((hi - lo) / width))
+    slots = int(math.floor((hi - lo) / width + 1e-6))
+    if slots < 1:
+        return None
     slot = djb2(name) % slots
-    return lo + bw_khz / 2000.0 + slot * width
+    return round(lo + bw_khz / 2000.0 + slot * width, 4)
 
 
 def xor_hash(data):
@@ -580,7 +638,9 @@ def decode_lorawan(data):
 
 
 # US915 channel plan
-def lw_uplink_channels(subband):
+def lw_uplink_channels(subband, region="US"):
+    if region == "EU":
+        return eu_channels(up=True)
     base = (subband - 1) * 8
     chans = [{"ch": base + k, "freq": round(902.3 + 0.2 * (base + k), 3), "bw": 125,
               "sfs": [7, 8, 9, 10]} for k in range(8)]
@@ -589,9 +649,26 @@ def lw_uplink_channels(subband):
     return chans
 
 
-def lw_downlink_channels():
+def lw_downlink_channels(region="US"):
+    if region == "EU":
+        return eu_channels(up=False)
     return [{"ch": k, "freq": round(923.3 + 0.6 * k, 3), "bw": 500, "sfs": [7, 8, 9, 10, 11, 12]}
             for k in range(8)]
+
+
+# EU868 channel plan: the 3 mandatory channels, the 5 extra channels The Things Network and
+# most networks add, and the SF7/250 kHz channel. Gateways answer (RX1) on the uplink channel
+# with inverted IQ; RX2 is 869.525 MHz (SF9 on TTN, SF12 in the spec).
+EU_UP = [868.1, 868.3, 868.5, 867.1, 867.3, 867.5, 867.7, 867.9]
+
+
+def eu_channels(up=True):
+    chans = [{"ch": k, "freq": f, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]} for k, f in enumerate(EU_UP)]
+    if up:
+        chans.append({"ch": 8, "freq": 868.3, "bw": 250, "sfs": [7]})
+    else:
+        chans.append({"ch": "R2", "freq": 869.525, "bw": 125, "sfs": [7, 8, 9, 10, 11, 12]})
+    return chans
 
 
 # --------------------------------------------------------------------------
@@ -794,9 +871,8 @@ class SX1262:
         self.cmd(0x80, [0x01])                                   # SetStandby(STDBY_XOSC)
         self.cmd(0x8A, [0x01])                                   # SetPacketType(LoRa)
         self.set_frequency(915.0)
-        self.cmd(0x98, [0xE1, 0xE9])                             # CalibrateImage 902-928 MHz
-        time.sleep(0.005)
-        self.wait_busy(0.5)
+        self.calibrate_image((0xE1, 0xE9))                       # 902-928 MHz; the scanner
+        #                                                          recalibrates for its region
         self.cmd(0x8F, [0x00, 0x00])                             # SetBufferBaseAddress
         self.write_reg(0x08AC, [0x96])                           # RX boosted gain
         self.set_sync_word(MESH_SYNC_WORD)
@@ -809,6 +885,12 @@ class SX1262:
         if err & 0x20:
             raise RadioError("SX1262 oscillator (TCXO) failed to start, errors=0x%04x" % err)
         return err
+
+    def calibrate_image(self, cal):
+        """CalibrateImage for the band in use (call in standby)."""
+        self.cmd(0x98, list(cal))
+        time.sleep(0.005)
+        self.wait_busy(0.5)
 
     def set_sync_word(self, sw):
         # RadioLib mapping with control bits 0x44: 0x2B -> 0x24 0xB4
@@ -1116,34 +1198,19 @@ LW_PREAMBLE = 8
 
 
 class Scanner:
-    def __init__(self, radio_factory, gps=None):
+    def __init__(self, radio_factory, gps=None, region="US"):
         self.radio_factory = radio_factory
         self.gps = gps or NoGps()
         self.lock = threading.Lock()
         self.mode = "sweep"            # sweep | find | lwan
         self.listen_mode = "find"      # what the Packets / Map pages listen with
-        self.sweep = [None] * SWEEP_POINTS
-        self.maxhold = [None] * SWEEP_POINTS
-        self.waterfall = deque(maxlen=100)
-        self.sweeps_done = 0
-        self.sweep_pos = 0
-        self.presets = [{"name": n, "bw": bw, "sf": sf, "cr": cr,
-                         "freq": preset_frequency(n, bw), "preambles": 0, "headers": 0,
-                         "packets": 0, "bad": 0, "last_rssi": None, "last_t": None, "listen_s": 0.0}
-                        for n, bw, sf, cr in PRESETS]
-        self.current = 0
         self.locked = False
         self.dwell = 15.0
         self.dwell_start = time.monotonic()
         # LoRaWAN listening
         self.lw_subband = 2
-        self.lw_dir = "up"
-        self.lw_lock_row = None        # index into lw_rows(), or None = hop all channels
-        self.lw_sf = None              # None = all spreading factors
         self.lw_dwell = 2.0
-        self.lw_pos = 0
-        self.lw_cells = {}             # (dir, subband, ch, sf) -> {"pkts", "pre", "last_rssi", "last_t"}
-        self.lw_cur = None
+        self._setup_region(region)
         self.packets = deque(maxlen=300)
         self.nodes = {}
         self.coverage = []             # packets heard with a GPS position (this session)
@@ -1153,6 +1220,47 @@ class Scanner:
         self.stop_flag = False
         self.log_path = None
         self.counts = {"mesh": 0, "lwan": 0, "other": 0}
+
+    def _setup_region(self, key):
+        """Band, presets and channel plan for a region (call with the lock held, or before start)."""
+        self.region = key
+        r = REGIONS[key]
+        self.band_lo, self.band_hi = r["band"]
+        self.sweep_step = r["step"]
+        self.sweep_points = int(round((self.band_hi - self.band_lo) / self.sweep_step))
+        self.sweep = [None] * self.sweep_points
+        self.maxhold = [None] * self.sweep_points
+        self.waterfall = deque(maxlen=100)
+        self.sweeps_done = 0
+        self.sweep_pos = 0
+        mlo, mhi = r["mesh"]
+        self.presets = []
+        for n, bw, sf, cr in PRESETS:
+            f = preset_frequency(n, bw, mlo, mhi)
+            if f is None:
+                continue
+            self.presets.append({"name": n, "bw": bw, "sf": sf, "cr": cr, "freq": f, "preambles": 0,
+                                 "headers": 0, "packets": 0, "bad": 0, "last_rssi": None,
+                                 "last_t": None, "listen_s": 0.0})
+        self.current = 0
+        self.locked = False
+        self.lw_dir = "up"
+        self.lw_lock_row = None        # index into lw_rows(), or None = hop all channels
+        self.lw_sf = None              # None = all spreading factors
+        self.lw_pos = 0
+        self.lw_cells = {}             # (dir, subband, ch, sf) -> {"pkts", "pre", "last_rssi", "last_t"}
+        self.lw_cur = None
+        self.dwell_start = time.monotonic()
+        self._recalibrate = True
+        self._reconfigure = True
+
+    def sweep_freq(self, i):
+        return self.band_lo + self.sweep_step / 2 + i * self.sweep_step
+
+    def set_region(self, key):
+        with self.lock:
+            if key != self.region:
+                self._setup_region(key)
 
     # -- control --
     def start(self):
@@ -1181,7 +1289,15 @@ class Scanner:
 
     # -- LoRaWAN plan --
     def lw_rows(self):
-        return lw_uplink_channels(self.lw_subband) if self.lw_dir == "up" else lw_downlink_channels()
+        if self.lw_dir == "up":
+            return lw_uplink_channels(self.lw_subband, self.region)
+        return lw_downlink_channels(self.region)
+
+    def lw_sfs(self):
+        """Spreading factors used in the current region and direction."""
+        if self.region == "US" and self.lw_dir == "up":
+            return [7, 8, 9, 10]
+        return [7, 8, 9, 10, 11, 12]
 
     def lw_combos(self):
         rows = self.lw_rows()
@@ -1196,8 +1312,11 @@ class Scanner:
         return combos
 
     def lw_cell(self, row, sf):
-        key = (self.lw_dir, self.lw_subband if self.lw_dir == "up" else 0, row["ch"], sf)
+        key = (self.lw_dir, self.lw_band_key(), row["ch"], sf)
         return self.lw_cells.setdefault(key, {"pkts": 0, "pre": 0, "last_rssi": None, "last_t": None})
+
+    def lw_band_key(self):
+        return self.lw_subband if self.lw_dir == "up" and self.region == "US" else 0
 
     def lw_changed(self):
         with self.lock:
@@ -1227,6 +1346,14 @@ class Scanner:
                     mode = self.mode
                     reconf = self._reconfigure
                     self._reconfigure = False
+                    recal = self._recalibrate
+                    self._recalibrate = False
+                    region = REGIONS[self.region]
+                if recal:
+                    radio.standby()
+                    radio.set_frequency(sum(region["band"]) / 2)
+                    radio.calibrate_image(region["cal"])
+                    configured = None
                 if mode == "sweep":
                     if configured != "sweep" or reconf:
                         radio.standby()
@@ -1250,7 +1377,7 @@ class Scanner:
                         ri, sf = combos[self.lw_pos % len(combos)]
                         row = self.lw_rows()[ri]
                         up = self.lw_dir == "up"
-                    key = ("lwan", self.lw_dir, self.lw_subband, row["ch"], sf)
+                    key = ("lwan", self.region, self.lw_dir, self.lw_subband, row["ch"], sf)
                     if configured != key or reconf:
                         radio.standby()
                         radio.set_sync_word(LW_SYNC_WORD)
@@ -1271,9 +1398,14 @@ class Scanner:
 
     def _sweep_step(self, radio):
         """Measure a handful of points, then return so mode changes stay responsive."""
+        with self.lock:
+            region = self.region
         for _ in range(8):
-            i = self.sweep_pos
-            f = BAND_LO + SWEEP_STEP / 2 + i * SWEEP_STEP
+            with self.lock:
+                if self.region != region:      # region switched meanwhile
+                    return
+                i = self.sweep_pos
+                f = self.sweep_freq(i)
             radio.standby()
             radio.set_frequency(f)
             radio.rx_continuous()
@@ -1284,15 +1416,16 @@ class Scanner:
                 time.sleep(0.0008)
             peak = max(vals)
             with self.lock:
+                if self.region != region:
+                    return
                 self.sweep[i] = peak
                 mh = self.maxhold[i]
                 self.maxhold[i] = peak if mh is None else max(mh, peak)
-            self.sweep_pos = (i + 1) % SWEEP_POINTS
-            if self.sweep_pos == 0:
-                with self.lock:
+                self.sweep_pos = (i + 1) % self.sweep_points
+                if self.sweep_pos == 0:
                     self.waterfall.appendleft(list(self.sweep))
                     self.sweeps_done += 1
-                return
+                    return
 
     def _listen(self, radio):
         p = self.presets[self.current]
@@ -1459,14 +1592,24 @@ def write_kml(scanner, path=None):
 class SimRadio:
     """Stand-in radio for previews and tests (produces real, decodable frames)."""
 
-    def __init__(self, seed=1):
+    def __init__(self, seed=1, region="US"):
         self.rng = random.Random(seed)
+        self.region = region
         self.freq = 915.0
         self.cfg = None
         self.sync = MESH_SYNC_WORD
 
+    def _mesh_active(self):
+        """(name, freq, sf) of the presets the simulated mesh uses."""
+        lo, hi = REGIONS[self.region]["mesh"]
+        return [(n, preset_frequency(n, bw, lo, hi), sf) for n, bw, sf, _cr in PRESETS
+                if n in ("LongFast", "MediumFast")]
+
     def standby(self):
         pass
+
+    def calibrate_image(self, cal):
+        self.region = next(k for k, r in REGIONS.items() if r["cal"] == tuple(cal))
 
     def set_sync_word(self, sw):
         self.sync = sw
@@ -1482,7 +1625,12 @@ class SimRadio:
 
     def rssi_inst(self):
         v = -118 + self.rng.gauss(0, 1.5)
-        for c, amp, w in ((913.125, 18, 0.15), (906.875, 9, 0.15), (904.3, 14, 0.1), (915.0, 6, 1.5)):
+        if self.region == "EU":
+            peaks = ((869.525, 18, 0.15), (868.1, 14, 0.07), (868.3, 9, 0.07), (867.5, 7, 0.07),
+                     (865.7, 6, 0.4))
+        else:
+            peaks = ((913.125, 18, 0.15), (906.875, 9, 0.15), (904.3, 14, 0.1), (915.0, 6, 1.5))
+        for c, amp, w in peaks:
             if abs(self.freq - c) < w and self.rng.random() < 0.6:
                 v = max(v, -118 + amp + self.rng.gauss(0, 2))
         return v
@@ -1491,7 +1639,7 @@ class SimRadio:
         if not self.cfg:
             return False
         if self.sync == MESH_SYNC_WORD:
-            return abs(self.freq - 906.875) < 0.01 or abs(self.freq - 913.125) < 0.01
+            return any(abs(self.freq - f) < 0.01 and self.cfg[1] == sf for _n, f, sf in self._mesh_active())
         return self.cfg[1] in (9, 10) and not self.cfg[3]
 
     def irq(self):
@@ -1508,8 +1656,9 @@ class SimRadio:
         rssi, snr = -104 + self.rng.gauss(0, 6), 2.5 + self.rng.gauss(0, 3)
         if self.sync == LW_SYNC_WORD:
             return sim_lorawan_frame(self.rng), rssi, snr
-        name = "LongFast" if abs(self.freq - 906.875) < 0.01 else "MediumFast"
-        return sim_mesh_frame(self.rng, name), rssi, snr
+        name = next((n for n, f, sf in self._mesh_active()
+                     if abs(self.freq - f) < 0.01 and self.cfg[1] == sf), "LongFast")
+        return sim_mesh_frame(self.rng, name, where=SIM_WHERE[self.region]), rssi, snr
 
     def sleep(self):
         pass
@@ -1534,11 +1683,12 @@ def _pbf(num, wt, v):
     return k + struct.pack("<I", v & 0xFFFFFFFF)
 
 
+SIM_WHERE = {"US": (41.88, -87.63), "EU": (50.11, 8.68)}   # sample positions (Chicago, Frankfurt)
 SIM_NODES = [(0xa1b2c3d4, "Tyler Ridge Repeater", "TRR"), (0x5e6f7081, "Ann's T-Echo", "ANN"),
              (0x0badf00d, "Base Station", "BASE")]
 
 
-def sim_mesh_frame(rng, preset="LongFast", port=None):
+def sim_mesh_frame(rng, preset="LongFast", port=None, where=(41.88, -87.63)):
     num, long_, short = rng.choice(SIM_NODES)
     port = port or rng.choice([1, 1, 4, 67, 3, 70])
     if port == 1:
@@ -1550,7 +1700,8 @@ def sim_mesh_frame(rng, preset="LongFast", port=None):
         body = _pbf(1, 5, int(time.time())) + _pbf(2, 2, _pbf(1, 0, 87) + _pbf(2, 5, struct.unpack(
             "<I", struct.pack("<f", 4.02))[0]) + _pbf(3, 5, struct.unpack("<I", struct.pack("<f", 3.5))[0]))
     elif port == 3:
-        body = _pbf(1, 5, int(41.88 * 1e7)) + _pbf(2, 5, int(-87.63 * 1e7) & 0xFFFFFFFF) + _pbf(3, 0, 190)
+        body = _pbf(1, 5, int(where[0] * 1e7) & 0xFFFFFFFF) + _pbf(2, 5, int(where[1] * 1e7) & 0xFFFFFFFF) + \
+            _pbf(3, 0, 190)
     else:
         body = _pbf(1, 2, struct.pack("<II", 0x5e6f7081, 0x0badf00d))
     data = _pbf(1, 0, port) + _pbf(2, 2, body)
@@ -1676,6 +1827,8 @@ class Renderer:
         else:
             txt, col = ("starting", YELLOW)
         self.tr(d, 270, 4, txt, self.f_smb, col)
+        rx = 270 - d.textlength(txt, font=self.f_smb)
+        self.tr(d, rx - 5, 5, REGIONS[self.region]["name"].replace(" ", ""), self.f_xs, PURPLE)
         self.tr(d, 314, 3, datetime.now().strftime("%H:%M"), self.f_reg, TEXT)
 
     def hint_text(self, d, x, y, text, font, col):
@@ -1697,15 +1850,20 @@ class Renderer:
             self.tr(d, 314, H - 13, right, self.f_sm, rcol)
 
     def freq_x(self, f, x0, x1):
-        return x0 + (x1 - x0) * (f - BAND_LO) / (BAND_HI - BAND_LO)
+        lo, hi = self.band
+        return x0 + (x1 - x0) * (f - lo) / (hi - lo)
 
     def axis(self, d, x0, x1, y):
-        for f in (902, 906, 910, 914, 918, 922, 926):
+        lo, hi = self.band
+        for f in REGIONS[self.region]["ticks"]:
             x = self.freq_x(f, x0, x1)
             d.line((x, y, x, y + 3), fill=DIM)
             self.tc(d, x, y + 3, str(f), self.f_xs, DIM)
-        xc = self.freq_x(CAP_MAX_MHZ, x0, x1)
-        d.line((xc, y - 2, x1, y - 2), fill=(90, 40, 40), width=2)
+        # red bar: outside the Cap's rated 868-923 MHz
+        if hi > CAP_MAX_MHZ:
+            d.line((self.freq_x(CAP_MAX_MHZ, x0, x1), y - 2, x1, y - 2), fill=(90, 40, 40), width=2)
+        if lo < CAP_MIN_MHZ:
+            d.line((x0, y - 2, self.freq_x(CAP_MIN_MHZ, x0, x1), y - 2), fill=(90, 40, 40), width=2)
 
     # -- pages --
     def page_spectrum(self, d, sc):
@@ -1723,10 +1881,11 @@ class Renderer:
             cur = list(sc.sweep)
             mh = list(sc.maxhold)
             pos = sc.sweep_pos
-        bw = (x1 - x0) / SWEEP_POINTS
+            npts = sc.sweep_points
+        bw = (x1 - x0) / npts
         noise = sorted(v for v in cur if v is not None)
         floor = noise[len(noise) // 4] if noise else None
-        for i in range(SWEEP_POINTS):
+        for i in range(npts):
             xa = x0 + i * bw
             if mh[i] is not None:
                 ym = y1 - (y1 - y0) * (max(lo, min(hi, mh[i])) - lo) / (hi - lo)
@@ -1741,18 +1900,19 @@ class Renderer:
         self.axis(d, x0, x1, y1 + 2)
         d.text((10, 24), "dBm", font=self.f_xs, fill=DIM)
         if floor is not None:
-            pk_i = max(range(SWEEP_POINTS), key=lambda k: mh[k] if mh[k] is not None else -999)
-            pk_f = BAND_LO + SWEEP_STEP / 2 + pk_i * SWEEP_STEP
+            pk_i = max(range(npts), key=lambda k: mh[k] if mh[k] is not None else -999)
+            pk_f = sc.sweep_freq(pk_i)
             self.tr(d, 310, 24, "floor {:.0f}  peak {:.0f} @ {:.2f}".format(
                 floor, mh[pk_i], pk_f), self.f_xs, TEXT)
-        self.footer(d, "purple = Meshtastic presets   M clear max", "{} sweeps".format(sc.sweeps_done))
+        self.footer(d, "purple = Meshtastic   M clear max   R region", "{} sweeps".format(sc.sweeps_done))
 
     def page_waterfall(self, d, sc):
         self.panel(d, (4, 22, 316, 152))
         x0, x1, y0, y1 = 10, 310, 26, 130
         with sc.lock:
             rows = list(sc.waterfall)
-        bw = (x1 - x0) / SWEEP_POINTS
+            npts = sc.sweep_points
+        bw = (x1 - x0) / npts
         rh = 1 if len(rows) > 50 else 2
         y = y0
         for row in rows:
@@ -1768,7 +1928,7 @@ class Renderer:
             x = self.freq_x(p["freq"], x0, x1)
             d.polygon([(x - 3, y1 + 1), (x + 3, y1 + 1), (x, y1 + 5)], fill=PURPLE)
         self.axis(d, x0, x1, y1 + 7)
-        self.footer(d, "newest at top · ~1.5 s per row", "{} rows".format(len(rows)))
+        self.footer(d, "newest at top · one row per sweep", "{} rows".format(len(rows)))
 
     def page_finder(self, d, sc, ui):
         self.panel(d, (4, 22, 316, 152))
@@ -1790,7 +1950,7 @@ class Renderer:
                 d.rectangle((6, y - 1, 314, y + 11), fill=SEL)
             if i == cur:
                 d.polygon([(8, y + 1), (8, y + 9), (13, y + 5)], fill=GREEN if not locked else YELLOW)
-            col = TEXT if p["freq"] <= CAP_MAX_MHZ else DIM
+            col = TEXT if cap_rated(p["freq"]) else DIM
             d.text((16, y), p["name"], font=self.f_sm, fill=col)
             d.text((100, y), "{:.3f}".format(p["freq"]), font=self.f_sm, fill=col)
             act = p["preambles"]
@@ -1814,8 +1974,13 @@ class Renderer:
             lock_row, sf_lock = sc.lw_lock_row, sc.lw_sf
             cells = {k: dict(v) for k, v in sc.lw_cells.items()}
             sb = sc.lw_subband
-        sfs = [7, 8, 9, 10] if up else [7, 8, 9, 10, 11, 12]
-        title = "Sub-band {} · device uplinks".format(sb) if up else "Gateway downlinks (923–928 MHz)"
+            bkey = sc.lw_band_key()
+            sfs = sc.lw_sfs()
+            eu = sc.region == "EU"
+        if eu:
+            title = "EU868 · device uplinks" if up else "EU868 · gateway downlinks (RX1 + RX2)"
+        else:
+            title = "Sub-band {} · device uplinks".format(sb) if up else "Gateway downlinks (923–928 MHz)"
         d.text((10, 24), title, font=self.f_smb, fill=PURPLE)
         x0 = 112
         cw = (310 - x0) / len(sfs)
@@ -1828,16 +1993,18 @@ class Renderer:
         for i, r in enumerate(rows):
             if i == sel:
                 d.rectangle((6, y - 1, 314, y + 10), fill=SEL)
-            col = TEXT if r["freq"] <= CAP_MAX_MHZ else DIM
+            col = TEXT if cap_rated(r["freq"]) else DIM
             mark = "▸" if lock_row == i else " "
-            d.text((8, y - 1), "{}ch{:<2} {:.1f}{}".format(mark, r["ch"], r["freq"],
-                                                          "" if r["bw"] == 125 else " 500k"),
+            freq = "{:.3f}".format(r["freq"]).rstrip("0")
+            freq += "0" if freq.endswith(".") else ""
+            d.text((8, y - 1), "{}ch{:<2} {}{}".format(mark, r["ch"], freq,
+                                                      "" if r["bw"] == 125 else " {}k".format(r["bw"])),
                    font=self.f_xs, fill=YELLOW if lock_row == i else col)
             for j, sf in enumerate(sfs):
                 cx0 = x0 + cw * j + 1
                 if sf not in r["sfs"]:
                     continue
-                key = (sc.lw_dir, sb if up else 0, r["ch"], sf)
+                key = (sc.lw_dir, bkey, r["ch"], sf)
                 c = cells.get(key, {})
                 n = c.get("pkts", 0)
                 fill = level_color(c["last_rssi"]) if n and c.get("last_rssi") is not None else \
@@ -1847,9 +2014,12 @@ class Renderer:
                     d.rectangle((cx0 - 1, y - 1, cx0 + cw - 1, y + 10), outline=GREEN, width=1)
                 if n:
                     self.tc(d, cx0 + cw / 2 - 1, y - 1, str(n), self.f_xs, BG)
-            y += 11 if up else 12
+            y += 11 if len(rows) > 8 else 12
         total = sum(v["pkts"] for v in cells.values())
-        hint = "▲▼ Enter lock  S SF  B band  D up/dn" if up else "▲▼ Enter lock  S SF  D up/down"
+        if eu:
+            hint = "▲▼ Enter lock  S SF  D up/down  R region"
+        else:
+            hint = "▲▼ Enter lock  S SF  B band  D up/dn" if up else "▲▼ Enter lock  S SF  D up/down"
         self.footer(d, hint, "{} pkts".format(total), GREEN if total else DIM)
 
     def page_packets(self, d, sc, ui):
@@ -1989,6 +2159,8 @@ class Renderer:
                 y += 13
 
     def render(self, page, sc, ui):
+        with sc.lock:
+            self.band, self.region = (sc.band_lo, sc.band_hi), sc.region
         img = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(img)
         self.header(d, page, sc, ui)
@@ -2007,7 +2179,12 @@ class Renderer:
                 self.page_packets(d, sc, ui)
         else:
             self.page_map(d, sc, ui)
-        if ui.get("confirm"):
+        if ui.get("ask_region"):
+            self.page_message(d, "Choose your region",
+                              ["E or 1 = Europe 868 MHz (863–870)",
+                               "U or 2 = USA 915 MHz (902–928)", "",
+                               "Change it later with R · ESC = quit"], PURPLE)
+        elif ui.get("confirm"):
             self.page_message(d, "LoRa radio in use",
                               ["“{}” is running and is using the LoRa radio.".format(ui["confirm"]),
                                "Close it first, then open the scanner again.", "",
@@ -2134,6 +2311,22 @@ class App:
         self.ui["toast"] = (msg, col)
         self.ui["toast_until"] = time.monotonic() + secs
 
+    def set_region(self, key, announce=True):
+        self.sc.set_region(key)
+        save_region(key)
+        self.ui["sel"], self.ui["lw_sel"] = 0, 0
+        if announce:
+            self.toast("Region: " + REGIONS[key]["long"], PURPLE, 2.5)
+
+    def ask_region(self, code):
+        """Region chooser on first start. Returns True once a region was picked."""
+        pick = {KEY_E: "EU", KEY_U: "US", KEY_1: "EU", KEY_2: "US"}.get(code)
+        if pick:
+            self.set_region(pick)
+            self.ui["ask_region"] = False
+            return True
+        return False
+
     def set_page(self, p):
         self.page = p % len(PAGES)
         self.ui["detail"] = False
@@ -2169,9 +2362,12 @@ class App:
             self.set_page(self.page - 1)
         elif code in NUM_KEYS:
             self.set_page(NUM_KEYS[code])
+        elif code == KEY_R:
+            nxt = REGION_ORDER[(REGION_ORDER.index(self.sc.region) + 1) % len(REGION_ORDER)]
+            self.set_region(nxt)
         elif self.page == P_SPEC and code == KEY_M:
             with self.sc.lock:
-                self.sc.maxhold = [None] * SWEEP_POINTS
+                self.sc.maxhold = [None] * self.sc.sweep_points
             self.toast("Max-hold cleared")
         elif self.page == P_FIND:
             n = len(self.sc.presets)
@@ -2213,10 +2409,12 @@ class App:
                     self.toast("Listening on ch{} only".format(sc.lw_rows()[sel]["ch"]), YELLOW)
                 sc.lw_changed()
             elif code == KEY_S:
-                opts = [None, 7, 8, 9, 10] if sc.lw_dir == "up" else [None, 7, 8, 9, 10, 11, 12]
+                opts = [None] + sc.lw_sfs()
                 sc.lw_sf = opts[(opts.index(sc.lw_sf) + 1) % len(opts) if sc.lw_sf in opts else 0]
                 sc.lw_changed()
                 self.toast("All spreading factors" if sc.lw_sf is None else "SF{} only".format(sc.lw_sf))
+            elif code == KEY_B and sc.region == "EU":
+                self.toast("EU868 has no sub-bands")
             elif code == KEY_B and sc.lw_dir == "up":
                 sc.lw_subband = sc.lw_subband % 8 + 1
                 sc.lw_lock_row = None
@@ -2228,8 +2426,11 @@ class App:
                 sc.lw_lock_row, sc.lw_sf = None, None
                 ui["lw_sel"] = 0
                 sc.lw_changed()
-                self.toast("Gateway downlinks (above the Cap's rated 923 MHz)" if sc.lw_dir == "down"
-                           else "Device uplinks", YELLOW if sc.lw_dir == "down" else CYAN, 3.0)
+                if sc.region == "EU":
+                    self.toast("Gateway downlinks (RX1 + RX2)" if sc.lw_dir == "down" else "Device uplinks")
+                else:
+                    self.toast("Gateway downlinks (above the Cap's rated 923 MHz)" if sc.lw_dir == "down"
+                               else "Device uplinks", YELLOW if sc.lw_dir == "down" else CYAN, 3.0)
             elif code in (KEY_EQUAL, KEY_KPPLUS):
                 sc.lw_dwell = min(30.0, sc.lw_dwell * 2)
                 self.toast("{:.0f} s per channel/SF".format(sc.lw_dwell))
@@ -2273,15 +2474,15 @@ class FakeGps:
         pass
 
 
-def preview(path, page, mock):
-    sc = Scanner(lambda: SimRadio())
+def preview(path, page, mock, region="US"):
+    sc = Scanner(lambda: SimRadio(region=region), region=region)
     app = App(sc)
     if mock:
-        r = SimRadio()
+        r = SimRadio(region=region)
         r.set_lora(125, 7, 5)
         for _ in range(60):
-            for i in range(SWEEP_POINTS):
-                r.set_frequency(BAND_LO + SWEEP_STEP / 2 + i * SWEEP_STEP)
+            for i in range(sc.sweep_points):
+                r.set_frequency(sc.sweep_freq(i))
                 v = max(r.rssi_inst() for _ in range(6))
                 sc.sweep[i] = v
                 sc.maxhold[i] = v if sc.maxhold[i] is None else max(sc.maxhold[i], v)
@@ -2289,9 +2490,9 @@ def preview(path, page, mock):
             sc.sweeps_done += 1
         sc.sweep_pos = 37
         sc.status = "running"
-        # a short drive with packets heard along it (Chicago, sample data)
+        # a short drive with packets heard along it (Chicago / Frankfurt, sample data)
         track, rng = [], random.Random(3)
-        la, lo = 41.8806, -87.6742
+        la, lo = (50.1109, 8.6821) if region == "EU" else (41.8806, -87.6742)
         for k in range(40):
             la += 0.0006 + rng.gauss(0, 0.0001)
             lo += 0.0009 * math.sin(k / 7) + rng.gauss(0, 0.0001)
@@ -2303,12 +2504,12 @@ def preview(path, page, mock):
         sc.current = 0
         calls = []
         for k in range(6):
-            fr = sim_mesh_frame(rng, "LongFast", port=[4, 1, 67, 1, 3, 70][k])
+            fr = sim_mesh_frame(rng, "LongFast", port=[4, 1, 67, 1, 3, 70][k], where=SIM_WHERE[region])
             calls.append((now - 900 + k * 150, track[k * 6][1:], {"mode": "mesh", "label": "LongFast",
                           "freq": lf["freq"], "sf": 11, "bw": 250}, fr, -112 + k * 4 + rng.gauss(0, 2),
                           rng.gauss(0, 4), False))
         for k in range(9):
-            row = lw_uplink_channels(2)[k % 8]
+            row = lw_uplink_channels(2, region)[k % 8]
             sf = [9, 10, 8, 7][k % 4]
             calls.append((now - 860 + k * 95, track[min(39, 4 + k * 4)][1:], {
                 "mode": "lwan", "label": "ch{} SF{}".format(row["ch"], sf), "freq": row["freq"], "sf": sf,
@@ -2320,7 +2521,7 @@ def preview(path, page, mock):
             sc.gps.here = here
             sc._record(ctx, fr, rssi, snr, bad, t)
         sc.gps.here = (la, lo)
-        sc.lw_cur = (10, 9)
+        sc.lw_cur = (2, 9) if region == "EU" else (10, 9)
         sc.mode = "lwan" if page == P_LWAN else sc.mode
         sc.log_path = None
     app.page = page
@@ -2339,11 +2540,17 @@ def main():
     if args and args[0] == "--preview":
         global LOG_DIR
         LOG_DIR = "/tmp/lorascan-preview"
+        reg = "US"
+        if "--region" in args and args.index("--region") + 1 < len(args):
+            reg = region_from_name(args[args.index("--region") + 1]) or "US"
         return preview(args[1] if len(args) > 1 else "preview.png",
-                       int(args[2]) if len(args) > 2 and args[2].isdigit() else 0, "--mock" in args)
+                       int(args[2]) if len(args) > 2 and args[2].isdigit() else 0, "--mock" in args, reg)
     if args and args[0] in ("--version", "-V"):
         print("LoRa Scanner", VERSION)
         return 0
+    cli_region = None
+    if "--region" in args and args.index("--region") + 1 < len(args):
+        cli_region = args[args.index("--region") + 1]
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
@@ -2356,20 +2563,27 @@ def main():
 
     hw = HardwareRadio()
     gps = GpsReader()
-    scanner = Scanner(hw.open, gps)
+    region = region_from_name(cli_region) or load_region()
+    scanner = Scanner(hw.open, gps, region or "EU")
     app = App(scanner)
     keys = Keys()
     renderer = Renderer()
+    app.ui["ask_region"] = region is None
     app.ui["confirm"] = radio_in_use()
     started = False
     try:
         while _running:
-            if not started and not app.ui["confirm"]:
+            if not started and not app.ui["confirm"] and not app.ui["ask_region"]:
                 gps.start()
                 scanner.start()
                 started = True
             fb.show(renderer.render(app.page, scanner, app.ui))
             for code, val in keys.poll(0.25):
+                if app.ui["ask_region"]:
+                    if code in (KEY_ESC, KEY_Q):
+                        return 0
+                    app.ask_region(code)
+                    continue
                 if app.ui["confirm"]:
                     if code in (KEY_ENTER, KEY_Y, KEY_SPACE):
                         app.ui["confirm"] = None
